@@ -6,6 +6,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.Linq;
 using System.Text;
 
@@ -89,6 +90,7 @@ namespace LaserGRBL.GrblEmulator
 			if (!opened)
 			{
 				opened = true;
+				EmuLog(null);
 				EmuLog("Client connected!");
 
 				lock (rxBuf)
@@ -257,8 +259,10 @@ namespace LaserGRBL.GrblEmulator
 
 					EmuLog(line.Trim("\n".ToCharArray()));
 				}
-				catch (Exception)
+				catch (Exception ex)
 				{
+					EmuLog("Emulator command failed: " + ex.Message);
+					EnqueueTX("error");
 				}
 			}
 
@@ -332,7 +336,9 @@ namespace LaserGRBL.GrblEmulator
 			{
 				try
 				{
+					cmd.BuildHelper();
 					TimeSpan cmdTime = SPB.AnalyzeCommand(cmd, true, conf);
+					CaptureBurnPath(cmd);
 					toSleep += TimeSpan.FromTicks(cmdTime.Ticks);
 
 					if (toSleep.TotalMilliseconds > 15) //execute sleep
@@ -358,5 +364,74 @@ namespace LaserGRBL.GrblEmulator
             else if (!EMULATE_MISSING_OK || rng.Next(0, 20) != 0)
                 EnqueueTX("ok");
         }
+
+		private void CaptureBurnPath(GrblCommand cmd)
+		{
+			bool linearMovement = SPB.G0G1 && cmd.IsLinearMovement;
+			bool arcMovement = SPB.G2G3 && cmd.IsArcMovement;
+			if (!SPB.TrueMovement() || (!linearMovement && !arcMovement))
+				return;
+
+			if (!SPB.LaserBurning)
+			{
+				EmuLog("Grayscale preview skipped movement: laser is off or S power is zero.");
+				return;
+			}
+
+			decimal maxPower = conf.MaxPWM;
+			if (maxPower <= 0)
+			{
+				EmuLog("Grayscale preview skipped movement: configured maximum PWM is zero.");
+				return;
+			}
+
+			decimal power = Settings.GetObject("Support Hardware PWM", true) ? SPB.S.Number : maxPower;
+			if (power <= 0)
+			{
+				EmuLog("Grayscale preview skipped movement: S power is zero.");
+				return;
+			}
+
+			int intensity = power >= maxPower
+				? 255
+				: (int)Math.Round((double)(power / maxPower) * 255);
+			if (intensity == 0)
+				return;
+
+			PointF[] points;
+			if (arcMovement)
+			{
+				GrblCommand.G2G3Helper arc = SPB.GetArcHelper(cmd);
+				double segmentCount = Math.Ceiling(arc.AbsLenght / 0.5);
+				int count = segmentCount >= 10000 ? 10000 : Math.Max(1, (int)segmentCount);
+				points = new PointF[count + 1];
+				for (int i = 0; i <= count; i++)
+				{
+					double angle = arc.StartAngle + arc.AngularWidth * i / count;
+					points[i] = new PointF(
+						(float)(arc.CenterX + arc.Ray * Math.Cos(angle)),
+						(float)(arc.CenterY + arc.Ray * Math.Sin(angle)));
+				}
+			}
+			else if (linearMovement)
+			{
+				points = new[]
+				{
+					new PointF((float)SPB.X.Previous, (float)SPB.Y.Previous),
+					new PointF((float)SPB.X.Number, (float)SPB.Y.Number)
+				};
+			}
+			else
+			{
+				return;
+			}
+
+			EmulatorUI.AddBurnPath(points, (byte)intensity);
+			EmuLog(string.Format(
+				"Grayscale preview captured {0} move(s) at S{1} ({2}/255).",
+				points.Length - 1,
+				SPB.S.Number,
+				intensity));
+		}
 	}
 }
